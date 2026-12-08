@@ -1,19 +1,25 @@
-# Mouse Reconnect
+# Mouse Pair Watch
 
-Mouse Reconnect is a Windows tray utility for handing off a paired Bluetooth mouse. Press **Ctrl+Alt+M** to release the selected mouse from this PC or try to reconnect it.
+Move a Bluetooth Low Energy mouse between Windows PCs by putting it into pairing mode and pressing **Ctrl+Alt+M** on the receiving PC. Mouse Pair Watch is the current app in the Mouse Reconnect project.
 
-## Install
+## Set up each PC
 
-Run the x64 setup program on Windows 10 (version 2004 or later) or Windows 11. Pick a paired mouse and decide whether to launch at sign-in. Setup asks for administrator approval once to install the application and authorize the selected mouse. You can choose another mouse or change **Launch at sign-in** from the tray menu. A different mouse may need one approval when you first select it.
+1. Install Mouse Pair Watch and launch it. Exit the older Mouse Reconnect app if it still owns Ctrl+Alt+M.
+2. Pair your mouse once in Windows Bluetooth settings so it appears in the tray's **Choose mouse** menu. If you just paired it, use **Refresh paired mice**.
+3. Choose the mouse. The app saves its display name locally and continues matching it after its Bluetooth address changes. Repeat on the second PC. You can choose another mouse at any time from the tray.
 
-The app finds Bluetooth endpoints with a Windows mouse device attached. A device that was just paired may take a few seconds to appear while Windows installs its input driver. If you install before pairing, use **Refresh paired mice** after pairing it in Windows.
+Only paired Bluetooth LE mice with a Windows mouse driver appear in the chooser. Choose a unique display name if several nearby devices have the same name. The app avoids pairing when more than one matching device is available.
 
-The app stays idle in the tray until you use the hotkey or the menu. The Windows tasks used by the hotkey run the system's PnP utility against the selected mouse's fixed device ID. They only run on demand. The sign-in option starts the tray app.
+## Switch PCs
 
-Releasing a mouse preserves the Windows pairing. A single-pairing mouse such as the Logitech M240 may require its physical pairing button after you pair it with a different PC. The app can guide you through re-pairing a Bluetooth Low Energy mouse if reconnect fails. Classic Bluetooth mouse reconnects rely on Windows and the mouse initiating the link.
+Hold the mouse's pairing button until its light blinks, then press **Ctrl+Alt+M** on the receiving PC. The tray light is **amber** while searching or pairing, **green** once Bluetooth connects, and **red** while disconnected and idle. Follow Windows' pairing confirmation if it appears. If pairing stops with an error, use the Windows **Connect** notification or press **Ctrl+Alt+Shift+M** to open Bluetooth settings.
 
-Use **Installed apps** to uninstall. If the app is open, exit from the tray first.
+After a sustained disconnect, the source PC removes its saved Windows pairing and stays idle. The selected name remains saved. Powering the mouse off can also trigger removal. To relinquish the mouse immediately, press the hotkey while connected or use **Release saved pairing** in the tray.
+
+Search starts off at launch or sign-in. Windows can still reconnect to a saved pairing. Launch at sign-in is optional. The app runs as your normal user.
+
+If you use Remote Desktop, pair the mouse to the PC running the Remote Desktop client so its input is forwarded into the session.
 
 ## Build
 
-Use the Windows MSVC Rust toolchain, the Windows SDK resource compiler, and Inno Setup 6. Run `.\Build-Installer.ps1`. The installer is written to `dist`.
+Use the Windows MSVC Rust toolchain, Windows SDK, and Inno Setup 6. Run **Build-Installer.ps1** to write the x64 installer to **dist**.

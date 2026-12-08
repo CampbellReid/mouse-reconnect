@@ -1,20 +1,27 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=installer/mouse.ico");
+    println!("cargo:rerun-if-changed=installer/paused.ico");
+    println!("cargo:rerun-if-changed=installer/searching.ico");
+    println!("cargo:rerun-if-changed=installer/connected.ico");
     println!("cargo:rerun-if-env-changed=RC");
     let resource = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("mouse.res");
     let script = resource.with_extension("rc");
-    let icon = env::current_dir().unwrap().join("installer/mouse.ico");
-    fs::write(
-        &script,
-        format!(
-            "101 ICON \"{}\"\n",
-            icon.display().to_string().replace('\\', "\\\\")
-        ),
-    )
-    .unwrap();
-
+    let directory = env::current_dir().unwrap().join("installer");
+    let assets = [
+        (101, "paused.ico"),
+        (102, "searching.ico"),
+        (103, "connected.ico"),
+    ]
+    .map(|(id, name)| {
+        let path = directory
+            .join(name)
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
+        format!("{id} ICON \"{path}\"\n")
+    });
+    fs::write(&script, assets.concat()).unwrap();
     let sdk = env::var_os("ProgramFiles(x86)")
         .map(PathBuf::from)
         .map(|p| p.join("Windows Kits/10/bin"));
@@ -39,7 +46,7 @@ fn main() {
         .expect("Windows SDK resource compiler (rc.exe) is required");
     assert!(status.success(), "Windows icon resource compilation failed");
     println!(
-        "cargo:rustc-link-arg-bin=MouseReconnect={}",
+        "cargo:rustc-link-arg-bin=MousePairWatch={}",
         resource.display()
     );
 }

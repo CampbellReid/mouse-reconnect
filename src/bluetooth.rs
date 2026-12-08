@@ -1,397 +1,858 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use windows::Devices::Bluetooth::{
-    BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice,
-    GenericAttributeProfile::GattSession,
-};
+use windows::Devices::Bluetooth::BluetoothLEDevice;
 use windows::Devices::Enumeration::{
-    DeviceInformation, DeviceInformationKind, DevicePairingResultStatus,
-    DeviceUnpairingResultStatus,
+    DeviceInformation, DeviceInformationCustomPairing, DeviceInformationKind,
+    DeviceInformationUpdate, DevicePairingKinds, DevicePairingRequestedEventArgs,
+    DevicePairingResult, DevicePairingResultStatus, DeviceUnpairingResultStatus, DeviceWatcher,
+    DeviceWatcherStatus,
 };
-use windows::Foundation::IPropertyValue;
-use windows::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows::Win32::Devices::Properties::DEVPKEY_Device_Parent;
-use windows::core::{HSTRING, Interface, PCWSTR, w};
+use windows::Foundation::{IPropertyValue, TypedEventHandler};
+use windows::core::{HSTRING, IInspectable, Interface};
+use windows_future::{AsyncStatus, IAsyncOperation};
 
-use crate::{Result, wide};
+use crate::{Apartment, Result, devices, settings};
 
 const ADDRESS: &str = "System.Devices.Aep.DeviceAddress";
 const CONNECTED: &str = "System.Devices.Aep.IsConnected";
 const CONNECTABLE: &str = "System.Devices.Aep.Bluetooth.Le.IsConnectable";
 
-#[derive(Clone, Debug)]
-pub struct Mouse {
-    pub address: String,
-    pub name: String,
-    pub node: String,
-    pub connected: bool,
-    pub disabled: bool,
-    low_energy: bool,
-    endpoint: Option<DeviceInformation>,
+pub enum Event {
+    Toggle,
+    Release,
+    RefreshMice,
+    SelectMouse(String),
+    Shutdown,
+    Added(u64, DeviceInformation),
+    Updated(u64, DeviceInformationUpdate),
+    Removed(u64, HSTRING),
+    Stopped(u64),
 }
 
-pub fn valid_address(address: &str) -> bool {
-    address.len() == 12 && address.bytes().all(|byte| byte.is_ascii_hexdigit())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayState {
+    Idle,
+    Searching,
+    Connected,
 }
 
-pub fn formatted_address(address: &str) -> String {
-    address
-        .as_bytes()
-        .chunks(2)
-        .map(|p| std::str::from_utf8(p).unwrap_or("?"))
-        .collect::<Vec<_>>()
-        .join(":")
+pub struct Status {
+    pub state: TrayState,
+    pub can_release: bool,
+    pub text: String,
+    pub notify: bool,
+    pub warning: bool,
 }
 
-pub fn remote_address(node: &str) -> Option<&str> {
-    let (bus, rest) = node.split_once('\\')?;
-    if !matches!(bus, "BTHLE" | "BTHENUM") {
-        return None;
-    }
-    let (device, instance) = rest.split_once('\\')?;
-    let address = device.strip_prefix("DEV_")?;
-    if !valid_address(address)
-        || instance.is_empty()
-        || !instance
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'&' || b == b'_')
-    {
-        return None;
-    }
-    Some(address)
+pub enum Update {
+    State(Status),
+    Mice {
+        names: Vec<String>,
+        selected: String,
+    },
 }
 
-fn locate(node: &str) -> Option<u32> {
-    let node = wide(node);
-    let mut handle = 0;
-    let status = unsafe {
-        CM_Locate_DevNodeW(
-            &mut handle,
-            PCWSTR(node.as_ptr()),
-            CM_LOCATE_DEVNODE_PHANTOM,
-        )
-    };
-    (status == CR_SUCCESS).then_some(handle)
-}
-
-fn problem(node: &str) -> Option<CM_PROB> {
-    let mut flags = CM_DEVNODE_STATUS_FLAGS(0);
-    let mut problem = CM_PROB(0);
-    let status = unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, locate(node)?, 0) };
-    (status == CR_SUCCESS).then_some(problem)
-}
-
-pub fn node_in_state(node: &str, enabled: bool) -> bool {
-    let expected = if enabled {
-        CM_PROB(0)
-    } else {
-        CM_PROB_DISABLED
-    };
-    problem(node) == Some(expected)
-}
-
-pub fn node_disabled(node: &str) -> bool {
-    node_in_state(node, false)
-}
-
-fn parent(node: &str) -> Option<String> {
-    // The parent property also works for the cached HID node of a disconnected mouse.
-    let handle = locate(node)?;
-    let mut buffer = [0u16; 512];
-    let mut size = std::mem::size_of_val(&buffer) as u32;
-    let mut kind = Default::default();
-    let result = unsafe {
-        CM_Get_DevNode_PropertyW(
-            handle,
-            &DEVPKEY_Device_Parent,
-            &mut kind,
-            Some(buffer.as_mut_ptr().cast()),
-            &mut size,
-            0,
-        )
-    };
-    if result != CR_SUCCESS {
-        return None;
-    }
-    Some(String::from_utf16_lossy(buffer.split(|&ch| ch == 0).next()?).to_ascii_uppercase())
-}
-
-fn mouse_nodes() -> Result<BTreeMap<String, String>> {
-    let class = w!("{4d36e96f-e325-11ce-bfc1-08002be10318}");
-    let mut size = 0;
-    let mut buffer;
-    loop {
-        let result =
-            unsafe { CM_Get_Device_ID_List_SizeW(&mut size, class, CM_GETIDLIST_FILTER_CLASS) };
-        if result != CR_SUCCESS {
-            return Err(format!("Windows could not list mouse devices ({:#x}).", result.0).into());
-        }
-        buffer = vec![0u16; size as usize];
-        let result =
-            unsafe { CM_Get_Device_ID_ListW(class, &mut buffer, CM_GETIDLIST_FILTER_CLASS) };
-        if result == CR_BUFFER_SMALL {
-            continue;
-        }
-        if result != CR_SUCCESS {
-            return Err(format!("Windows could not read mouse devices ({:#x}).", result.0).into());
-        }
-        break;
-    }
-
-    let mut nodes = BTreeMap::new();
-    for item in buffer
-        .split(|&ch| ch == 0)
-        .take_while(|item| !item.is_empty())
-    {
-        let mut id = String::from_utf16_lossy(item).to_ascii_uppercase();
-        for _ in 0..12 {
-            if let Some(address) = remote_address(&id) {
-                nodes.insert(address.to_owned(), id);
-                break;
-            }
-            let Some(next) = parent(&id) else { break };
-            id = next;
-        }
-    }
-    Ok(nodes)
-}
-
-pub fn verified_node(address: &str) -> Result<String> {
-    if !valid_address(address) {
-        return Err("Invalid Bluetooth address.".into());
-    }
-    mouse_nodes()?
-        .remove(&address.to_ascii_uppercase())
-        .ok_or_else(|| "Windows has no saved Bluetooth mouse at this address.".into())
-}
-
-fn property(info: &DeviceInformation, name: &str) -> Option<IPropertyValue> {
-    info.Properties()
-        .ok()?
-        .Lookup(&HSTRING::from(name))
-        .ok()?
-        .cast()
-        .ok()
-}
-
-fn endpoint_address(info: &DeviceInformation) -> Option<String> {
-    let address = property(info, ADDRESS)?
-        .GetString()
-        .ok()?
-        .to_string()
-        .replace(':', "")
-        .to_ascii_uppercase();
-    valid_address(&address).then_some(address)
-}
-
-fn flag(info: &DeviceInformation, name: &str) -> bool {
-    property(info, name)
-        .and_then(|value| value.GetBoolean().ok())
-        .unwrap_or(false)
-}
-
-fn scan(selector: &HSTRING, timeout: Duration) -> Result<Vec<DeviceInformation>> {
-    let properties = windows_collections::IIterable::from(vec![
+fn properties() -> windows_collections::IIterable<HSTRING> {
+    windows_collections::IIterable::from(vec![
         HSTRING::from(ADDRESS),
         HSTRING::from(CONNECTED),
         HSTRING::from(CONNECTABLE),
-    ]);
-    let operation = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
-        selector,
-        &properties,
-        DeviceInformationKind::AssociationEndpoint,
-    )?;
-    Ok(wait(operation, timeout)?.into_iter().collect())
+    ])
 }
 
-pub fn wait<T: windows::core::RuntimeType + 'static>(
-    operation: windows_future::IAsyncOperation<T>,
-    timeout: Duration,
+fn property(info: &DeviceInformation, key: &str) -> windows::core::Result<IPropertyValue> {
+    info.Properties()?.Lookup(&HSTRING::from(key))?.cast()
+}
+
+fn flag(info: &DeviceInformation, key: &str) -> bool {
+    property(info, key)
+        .and_then(|value| value.GetBoolean())
+        .unwrap_or(false)
+}
+
+fn wait<T: windows::core::RuntimeType + 'static>(
+    operation: IAsyncOperation<T>,
+    seconds: u64,
 ) -> Result<T> {
-    let timer = Instant::now();
-    while operation.Status()? == windows_future::AsyncStatus::Started {
-        if timer.elapsed() >= timeout {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while operation.Status()? == AsyncStatus::Started {
+        if Instant::now() >= deadline {
             let _ = operation.Cancel();
             return Err("Windows Bluetooth did not respond in time.".into());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(75));
     }
     Ok(operation.GetResults()?)
 }
 
-pub fn list() -> Result<Vec<Mouse>> {
-    let nodes = mouse_nodes()?;
-    let mut found = BTreeMap::new();
-    for low_energy in [true, false] {
-        let selector = if low_energy {
-            BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)?
-        } else {
-            BluetoothDevice::GetDeviceSelectorFromPairingState(true)?
-        };
-        for info in scan(&selector, Duration::from_secs(8))? {
-            let Some(address) = endpoint_address(&info) else {
-                continue;
-            };
-            let Some(node) = nodes.get(&address) else {
-                continue;
-            };
-            let mouse = Mouse {
-                address: address.clone(),
-                name: info.Name()?.to_string(),
-                node: node.clone(),
-                connected: flag(&info, CONNECTED) && !node_disabled(node),
-                disabled: node_disabled(node),
-                low_energy,
-                endpoint: Some(info),
-            };
-            if !found
-                .get(&address)
-                .is_some_and(|existing: &Mouse| existing.connected)
-            {
-                found.insert(address, mouse);
+fn paired_endpoints() -> Result<Vec<DeviceInformation>> {
+    let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)?;
+    let operation = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+        &selector,
+        &properties(),
+        DeviceInformationKind::AssociationEndpoint,
+    )?;
+    Ok(wait(operation, 8)?.into_iter().collect())
+}
+
+fn paired(name: &str) -> Result<Vec<DeviceInformation>> {
+    Ok(paired_endpoints()?
+        .into_iter()
+        .filter(|info| info.Name().is_ok_and(|value| value.to_string() == name))
+        .collect())
+}
+
+fn mouse_names() -> Result<Vec<String>> {
+    // Identify the mouse devices using current Windows metadata. The preference stores only the name.
+    let addresses = devices::mouse_addresses()?;
+    let mut names = BTreeSet::new();
+    for info in paired_endpoints()? {
+        let address = property(&info, ADDRESS)
+            .and_then(|value| value.GetString())
+            .map(|value| value.to_string().replace(':', "").to_ascii_uppercase());
+        if address.is_ok_and(|value| addresses.contains(&value)) {
+            let name = info.Name()?.to_string();
+            if !name.trim().is_empty() {
+                names.insert(name);
             }
         }
     }
-    // A disabled node can vanish from WinRT enumeration. Keep it selectable for re-enabling.
-    for (address, node) in nodes {
-        if found.contains_key(&address) || problem(&node) != Some(CM_PROB_DISABLED) {
-            continue;
-        }
-        found.insert(
-            address.clone(),
-            Mouse {
-                address,
-                name: "Bluetooth mouse".into(),
-                low_energy: node.starts_with("BTHLE\\"),
-                node,
-                connected: false,
-                disabled: true,
-                endpoint: None,
-            },
-        );
+    Ok(names.into_iter().collect())
+}
+
+fn known_pairing(name: &str, preferred: Option<&HSTRING>) -> Result<Option<DeviceInformation>> {
+    let mut found = paired(name)?;
+    if found.len() <= 1 {
+        return Ok(found.pop());
     }
-    Ok(found.into_values().collect())
-}
-
-pub fn connected(address: &str) -> Result<bool> {
-    Ok(list()?
-        .iter()
-        .any(|mouse| mouse.address == address && mouse.connected))
-}
-
-pub fn connect(mouse: &Mouse) -> Result<bool> {
-    if let Some(info) = &mouse.endpoint
-        && mouse.low_energy
+    if let Some(id) = preferred
+        && let Some(index) = found
+            .iter()
+            .position(|info| info.Id().is_ok_and(|value| &value == id))
     {
-        let device = wait(
-            BluetoothLEDevice::FromIdAsync(&info.Id()?)?,
-            Duration::from_secs(8),
-        )?;
-        if device.ConnectionStatus()? == BluetoothConnectionStatus::Connected {
-            return Ok(true);
-        }
-        let session = wait(
-            GattSession::FromDeviceIdAsync(&device.BluetoothDeviceId()?)?,
-            Duration::from_secs(8),
-        )?;
-        if session.CanMaintainConnection()? {
-            session.SetMaintainConnection(true)?;
-            let timer = Instant::now();
-            while timer.elapsed() < Duration::from_secs(8) {
-                if device.ConnectionStatus()? == BluetoothConnectionStatus::Connected {
-                    return Ok(true);
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
-        return Ok(false);
+        return Ok(Some(found.swap_remove(index)));
     }
-
-    let timer = Instant::now();
-    while timer.elapsed() < Duration::from_secs(8) {
-        if connected(&mouse.address)? {
-            return Ok(true);
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    let mut connected = found.into_iter().filter(|info| flag(info, CONNECTED));
+    let first = connected.next();
+    if first.is_some() && connected.next().is_none() {
+        return Ok(first);
     }
-    Ok(false)
+    Err(format!("Windows has several pairings named {name}. Remove the unwanted entries in Bluetooth settings.").into())
 }
 
-pub fn pair(mouse: &Mouse) -> Result<Option<String>> {
-    if !mouse.low_energy {
-        return Err("Open Windows Bluetooth settings to pair this mouse again.".into());
-    }
-    if !crate::confirm(
-        "Pair mouse",
-        "Hold the pairing button on the mouse until its light blinks, then click OK. Windows may ask you to confirm pairing.",
+fn unpair(info: &DeviceInformation) -> Result<()> {
+    let state = wait(info.Pairing()?.UnpairAsync()?, 20)?.Status()?;
+    if matches!(
+        state,
+        DeviceUnpairingResultStatus::Unpaired | DeviceUnpairingResultStatus::AlreadyUnpaired
     ) {
-        return Ok(None);
+        Ok(())
+    } else {
+        Err(format!(
+            "Windows could not remove the mouse pairing ({}). Try Release mouse again.",
+            state.0
+        )
+        .into())
     }
-    let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(false)?;
-    let find = |address: Option<&str>| -> Result<Option<DeviceInformation>> {
-        let mut results = Vec::new();
-        for info in scan(&selector, Duration::from_secs(36))? {
-            if !flag(&info, CONNECTABLE) || !info.Pairing()?.CanPair()? {
-                continue;
-            }
-            let matches = endpoint_address(&info).is_some_and(|id| {
-                address.map_or_else(|| id == mouse.address, |expected| id == expected)
-            });
-            if matches {
-                return Ok(Some(info));
-            }
-            if address.is_none() && info.Name()?.to_string() == mouse.name {
-                results.push(info);
-            }
-        }
-        match results.len() {
-            0 | 1 => Ok(results.pop()),
-            _ => Err("Several nearby devices have this mouse name.".into()),
-        }
-    };
+}
 
-    let mut candidate = find(None)?;
-    if candidate.is_none() {
-        let saved = list()?
-            .into_iter()
-            .find(|entry| entry.address == mouse.address);
-        if saved.as_ref().is_some_and(|entry| entry.connected) {
-            return Ok(Some(mouse.address.clone()));
+struct Watch {
+    device_watcher: DeviceWatcher,
+    added: i64,
+    updated: i64,
+    removed: i64,
+    stopped: i64,
+}
+
+impl Watch {
+    fn start(generation: u64, sender: &Sender<Event>) -> Result<Self> {
+        let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(false)?;
+        let device_watcher =
+            DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
+                &selector,
+                &properties(),
+                DeviceInformationKind::AssociationEndpoint,
+            )?;
+        let events = sender.clone();
+        let added = device_watcher.Added(
+            &TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
+                if let Some(info) = info.as_ref() {
+                    let _ = events.send(Event::Added(generation, info.clone()));
+                }
+                Ok(())
+            }),
+        )?;
+        let events = sender.clone();
+        let updated = device_watcher.Updated(&TypedEventHandler::<
+            DeviceWatcher,
+            DeviceInformationUpdate,
+        >::new(move |_, update| {
+            if let Some(update) = update.as_ref() {
+                let _ = events.send(Event::Updated(generation, update.clone()));
+            }
+            Ok(())
+        }))?;
+        let events = sender.clone();
+        let removed = device_watcher.Removed(&TypedEventHandler::<
+            DeviceWatcher,
+            DeviceInformationUpdate,
+        >::new(move |_, update| {
+            if let Some(update) = update.as_ref()
+                && let Ok(id) = update.Id()
+            {
+                let _ = events.send(Event::Removed(generation, id));
+            }
+            Ok(())
+        }))?;
+        let events = sender.clone();
+        let stopped = device_watcher.Stopped(
+            &TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
+                let _ = events.send(Event::Stopped(generation));
+                Ok(())
+            }),
+        )?;
+        let watch = Self {
+            device_watcher,
+            added,
+            updated,
+            removed,
+            stopped,
+        };
+        watch.device_watcher.Start()?;
+        Ok(watch)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.device_watcher.RemoveAdded(self.added);
+        let _ = self.device_watcher.RemoveUpdated(self.updated);
+        let _ = self.device_watcher.RemoveRemoved(self.removed);
+        let _ = self.device_watcher.RemoveStopped(self.stopped);
+        if matches!(
+            self.device_watcher.Status(),
+            Ok(DeviceWatcherStatus::Started | DeviceWatcherStatus::EnumerationCompleted)
+        ) {
+            let _ = self.device_watcher.Stop();
         }
-        if let Some(saved) = saved.and_then(|entry| entry.endpoint)
-            && flag(&saved, CONNECTABLE)
-            && crate::confirm(
-                "Replace saved pairing",
-                "Windows sees this mouse nearby but still has an old pairing. Replace that pairing on this PC?",
-            )
+    }
+}
+
+struct PairAttempt {
+    info: DeviceInformation,
+    operation: IAsyncOperation<DevicePairingResult>,
+    deadline: Instant,
+    ceremony: DeviceInformationCustomPairing,
+    requested: i64,
+    confirmation_callback: Arc<AtomicBool>,
+}
+
+impl PairAttempt {
+    fn start(info: DeviceInformation) -> Result<Self> {
+        let ceremony = info.Pairing()?.Custom()?;
+        let confirmation_callback = Arc::new(AtomicBool::new(false));
+        let confirmation = confirmation_callback.clone();
+        let requested = ceremony.PairingRequested(&TypedEventHandler::<
+            DeviceInformationCustomPairing,
+            DevicePairingRequestedEventArgs,
+        >::new(move |_, args| {
+            // On desktop Windows shows its own system consent dialog for ConfirmOnly.
+            if let Some(args) = args.as_ref()
+                && args.PairingKind()? == DevicePairingKinds::ConfirmOnly
+            {
+                confirmation.store(true, Ordering::Relaxed);
+                args.Accept()?;
+            }
+            Ok(())
+        }))?;
+        let operation = match ceremony.PairAsync(DevicePairingKinds::ConfirmOnly) {
+            Ok(operation) => operation,
+            Err(error) => {
+                let _ = ceremony.RemovePairingRequested(requested);
+                return Err(error.into());
+            }
+        };
+        Ok(Self {
+            info,
+            operation,
+            deadline: Instant::now() + Duration::from_secs(75),
+            ceremony,
+            requested,
+            confirmation_callback,
+        })
+    }
+}
+
+impl Drop for PairAttempt {
+    fn drop(&mut self) {
+        let _ = self.ceremony.RemovePairingRequested(self.requested);
+    }
+}
+
+struct Link {
+    id: HSTRING,
+    was_connected: bool,
+    disconnected_since: Option<Instant>,
+    settling_until: Option<Instant>,
+}
+
+impl Link {
+    fn is_connected(&self) -> bool {
+        self.was_connected && self.disconnected_since.is_none()
+    }
+    fn observe(&mut self, connected: bool, now: Instant) -> bool {
+        if connected {
+            self.was_connected = true;
+            self.settling_until = None;
+            self.disconnected_since = None;
+            return false;
+        }
+        if !self.was_connected {
+            return false;
+        }
+
+        // A short dip in the link state must not remove a healthy Windows pairing.
+        let since = *self.disconnected_since.get_or_insert(now);
+        now.duration_since(since) >= Duration::from_millis(1200)
+    }
+}
+struct Monitor {
+    name: String,
+    events: Sender<Event>,
+    status: Sender<Update>,
+    generation: u64,
+    watch: Option<Watch>,
+    candidates: HashMap<HSTRING, DeviceInformation>,
+    attempted: HashSet<HSTRING>,
+    retry: Option<(HSTRING, Instant)>,
+    retried: HashSet<HSTRING>,
+    candidate_since: Option<Instant>,
+    link: Option<Link>,
+    next_link_check: Instant,
+    pending: Option<PairAttempt>,
+    release_after_pair: bool,
+    watch_after_pair: bool,
+    last_warning: Option<String>,
+}
+
+impl Monitor {
+    fn report(&self, text: impl Into<String>, notify: bool, warning: bool) {
+        let _ = self.status.send(Update::State(Status {
+            state: if self.watch.is_some() {
+                TrayState::Searching
+            } else if self.link.as_ref().is_some_and(Link::is_connected) {
+                TrayState::Connected
+            } else {
+                TrayState::Idle
+            },
+            can_release: self.link.as_ref().is_some_and(|link| link.was_connected),
+            text: text.into(),
+            notify,
+            warning,
+        }));
+    }
+
+    fn refresh_mice(&self) -> Result<()> {
+        let _ = self.status.send(Update::Mice {
+            names: mouse_names()?,
+            selected: self.name.clone(),
+        });
+        Ok(())
+    }
+
+    fn select_mouse(&mut self, name: String) -> Result<()> {
+        if self.pending.is_some() {
+            return Err("Finish the current Windows pairing before choosing another mouse.".into());
+        }
+        let names = mouse_names()?;
+        if !names.contains(&name) {
+            return Err(
+                "Windows no longer lists that paired Bluetooth mouse. Refresh the mouse list."
+                    .into(),
+            );
+        }
+        let existing = known_pairing(&name, None)?;
+        settings::save(&name)?;
+        self.stop_search();
+        self.link = None;
+        self.last_warning = None;
+        self.name = name;
+        let _ = self.status.send(Update::Mice {
+            names,
+            selected: self.name.clone(),
+        });
+        if let Some(info) = existing {
+            self.track(&info, true, false)?;
+        } else {
+            self.report(
+                format!("Selected {}. Search is off.", self.name),
+                true,
+                false,
+            );
+        }
+        Ok(())
+    }
+    fn warning(&mut self, error: impl ToString) {
+        let text = error.to_string();
+        if self.last_warning.as_ref() != Some(&text) {
+            self.report(text.clone(), true, true);
+            self.last_warning = Some(text);
+        }
+    }
+
+    fn stop_search(&mut self) {
+        self.watch = None;
+        self.candidates.clear();
+        self.attempted.clear();
+        self.retry = None;
+        self.retried.clear();
+        self.candidate_since = None;
+    }
+
+    fn track(&mut self, info: &DeviceInformation, notify: bool, newly_paired: bool) -> Result<()> {
+        let id = info.Id()?;
+        let connected = flag(info, CONNECTED);
+        self.stop_search();
+        self.link = Some(Link {
+            id,
+            was_connected: connected,
+            disconnected_since: None,
+            settling_until: newly_paired.then(|| Instant::now() + Duration::from_secs(12)),
+        });
+        self.next_link_check = Instant::now();
+        let text = if connected {
+            format!("Connected to {}", self.name)
+        } else {
+            format!("Paused. Waiting for {} to connect.", self.name)
+        };
+        self.report(text, notify, false);
+        Ok(())
+    }
+
+    fn start_search(&mut self) -> Result<()> {
+        if self.name.is_empty() {
+            return Err("Choose a paired Bluetooth mouse from the tray menu first.".into());
+        }
+        self.last_warning = None;
+        if let Some(info) = known_pairing(&self.name, self.link.as_ref().map(|l| &l.id))? {
+            if flag(&info, CONNECTED) {
+                return self.track(&info, true, false);
+            }
+            unpair(&info)?;
+        }
+        self.link = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.watch = Some(Watch::start(self.generation, &self.events)?);
+        self.next_link_check = Instant::now();
+        self.report(format!("Searching for {}", self.name), true, false);
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if self.name.is_empty() {
+            return Err("Choose a paired Bluetooth mouse from the tray menu first.".into());
+        }
+        self.stop_search();
+        self.last_warning = None;
+        if self.pending.is_some() {
+            self.release_after_pair = true;
+            self.watch_after_pair = false;
+            self.report(
+                "Paused. Waiting for Windows pairing to finish before releasing the mouse.",
+                true,
+                false,
+            );
+            return Ok(());
+        }
+        let found = if let Some(link) = self.link.take() {
+            paired(&self.name)?
+                .into_iter()
+                .find(|info| info.Id().is_ok_and(|id| id == link.id))
+        } else {
+            known_pairing(&self.name, None)?
+        };
+        if let Some(info) = found {
+            unpair(&info)?;
+            self.report(
+                format!("Paused. Windows removed the {} pairing.", self.name),
+                true,
+                false,
+            );
+        } else {
+            self.report("Paused. No local mouse pairing.", true, false);
+        }
+        Ok(())
+    }
+
+    fn toggle(&mut self) -> Result<()> {
+        self.last_warning = None;
+        if self.release_after_pair {
+            self.watch_after_pair = !self.watch_after_pair;
+            self.report(
+                if self.watch_after_pair {
+                    "Watching will resume after Windows releases the mouse."
+                } else {
+                    "Paused. Windows is finishing the release."
+                },
+                true,
+                false,
+            );
+            Ok(())
+        } else if self.watch.is_some() || self.link.as_ref().is_some_and(|link| link.was_connected)
         {
-            let result =
-                wait(saved.Pairing()?.UnpairAsync()?, Duration::from_secs(20))?.Status()?;
-            if !matches!(
+            self.release()
+        } else {
+            self.start_search()
+        }
+    }
+
+    fn check_link(&mut self) -> Result<()> {
+        if self.pending.is_some()
+            || (self.link.is_none() && self.watch.is_none())
+            || Instant::now() < self.next_link_check
+        {
+            return Ok(());
+        }
+        self.next_link_check = Instant::now() + Duration::from_secs(1);
+
+        // The paired selector reads Windows' saved endpoints without starting inquiry.
+        let devices = paired(&self.name)?;
+        if self.watch.is_some() {
+            // A pairing completed through Swift Pair or Settings also satisfies this search.
+            if let [info] = devices.as_slice() {
+                self.track(info, true, false)?;
+            }
+            return Ok(());
+        }
+
+        let Some(link) = self.link.as_mut() else {
+            return Ok(());
+        };
+        let mut info = devices
+            .iter()
+            .find(|info| info.Id().is_ok_and(|id| id == link.id));
+        let settling = link
+            .settling_until
+            .is_some_and(|until| Instant::now() < until);
+        if info.is_none() && settling && devices.len() == 1 {
+            // The advertising ID can be replaced by Windows' bonded endpoint ID.
+            link.id = devices[0].Id()?;
+            info = devices.first();
+        }
+        let connected = info.is_some_and(|info| flag(info, CONNECTED));
+        let previously_connected = link.is_connected();
+        let disconnected = link.observe(connected, Instant::now());
+        if !link.was_connected && info.is_none() && !settling {
+            self.link = None;
+            self.report("Paused", false, false);
+            return Ok(());
+        }
+        if !disconnected {
+            if connected != previously_connected {
+                let text = if connected {
+                    format!("Connected to {}", self.name)
+                } else {
+                    format!("Paused. {} lost its connection.", self.name)
+                };
+                self.report(text, false, false);
+            }
+            return Ok(());
+        }
+        self.link = None;
+        if let Some(info) = info {
+            unpair(info)?;
+        }
+        self.report(
+            format!(
+                "{} disconnected. Pairing removed. Watching is off.",
+                self.name
+            ),
+            true,
+            false,
+        );
+        Ok(())
+    }
+
+    fn finish_pair(&mut self) -> Result<()> {
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        let state = pending.operation.Status()?;
+        if state == AsyncStatus::Started && Instant::now() < pending.deadline {
+            return Ok(());
+        }
+        let pending = self.pending.take().expect("pair operation was present");
+        let result: Result<_> = if state == AsyncStatus::Started {
+            let _ = pending.operation.Cancel();
+            Err("Windows pairing timed out.".into())
+        } else {
+            pending
+                .operation
+                .GetResults()
+                .and_then(|result| result.Status())
+                .map_err(Into::into)
+        };
+        if self.release_after_pair {
+            self.release_after_pair = false;
+            let resume = std::mem::take(&mut self.watch_after_pair);
+            if matches!(
                 result,
-                DeviceUnpairingResultStatus::Unpaired
-                    | DeviceUnpairingResultStatus::AlreadyUnpaired
+                Ok(DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired)
             ) {
-                return Err(
-                    format!("Windows could not remove the old pairing ({}).", result.0).into(),
+                unpair(&pending.info)?;
+                self.report(
+                    format!("Paused. Windows removed the {} pairing.", self.name),
+                    true,
+                    false,
+                );
+            } else {
+                self.release()?;
+            }
+            if resume {
+                self.start_search()?;
+            }
+            return Ok(());
+        }
+        match result {
+            Ok(DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired) => {
+                self.track(&pending.info, true, true)?;
+            }
+            Ok(DevicePairingResultStatus::OperationAlreadyInProgress) => {
+                self.report(
+                    "Windows is already pairing the mouse. Follow its prompt.",
+                    true,
+                    false,
                 );
             }
-            candidate = find(Some(&mouse.address))?;
+            Ok(status) => {
+                let id = pending.info.Id()?;
+                let confirmation_callback = pending.confirmation_callback.load(Ordering::Relaxed);
+                if self.watch.is_some()
+                    && !confirmation_callback
+                    && matches!(
+                        status,
+                        DevicePairingResultStatus::Failed
+                            | DevicePairingResultStatus::NotReadyToPair
+                    )
+                    && !self.retried.contains(&id)
+                {
+                    self.retry = Some((id, Instant::now() + Duration::from_secs(2)));
+                    self.report(
+                        "Windows could not start pairing. Retrying once.",
+                        false,
+                        false,
+                    );
+                } else {
+                    self.warning(format!(
+                        "Windows pairing failed ({}). Click Connect in the Windows notification or press Ctrl+Alt+Shift+M.",
+                        status.0
+                    ));
+                }
+            }
+            Err(error) => self.warning(error),
+        }
+        Ok(())
+    }
+
+    fn try_pair(&mut self) -> Result<()> {
+        if self.watch.is_none() || self.pending.is_some() {
+            return Ok(());
+        }
+        let mut found = self.candidates.iter().filter(|(_, info)| {
+            info.Name().is_ok_and(|name| name.to_string() == self.name)
+                && flag(info, CONNECTABLE)
+                && info.Pairing().and_then(|p| p.CanPair()).unwrap_or(false)
+        });
+        let Some((id, candidate)) = found.next() else {
+            self.candidate_since = None;
+            return Ok(());
+        };
+        if found.next().is_some() {
+            self.candidate_since = None;
+            self.warning(format!("Several nearby devices are advertising as {}. Put only your mouse in pairing mode.", self.name));
+            return Ok(());
+        }
+        let retrying = self
+            .retry
+            .as_ref()
+            .is_some_and(|(target, after)| target == id && Instant::now() >= *after);
+        if self.attempted.contains(id) && !retrying {
+            return Ok(());
+        }
+        if self
+            .candidate_since
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            < Duration::from_millis(600)
+        {
+            return Ok(());
+        }
+        let id = id.clone();
+        let info = candidate.clone();
+        self.candidate_since = None;
+        if retrying {
+            self.retry = None;
+            self.retried.insert(id.clone());
+        }
+        self.attempted.insert(id);
+        if let Some(existing) = known_pairing(&self.name, None)? {
+            return self.track(&existing, true, false);
+        }
+        self.pending = Some(PairAttempt::start(info)?);
+        self.report(
+            format!("Found {}. Follow any Windows pairing prompt.", self.name),
+            true,
+            false,
+        );
+        Ok(())
+    }
+
+    fn event(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Toggle => self.toggle()?,
+            Event::Release => self.release()?,
+            Event::RefreshMice => self.refresh_mice()?,
+            Event::SelectMouse(name) => self.select_mouse(name)?,
+            Event::Added(generation, info)
+                if self.watch.is_some() && generation == self.generation =>
+            {
+                self.candidates.insert(info.Id()?, info);
+            }
+            Event::Updated(generation, update)
+                if self.watch.is_some() && generation == self.generation =>
+            {
+                if let Some(info) = self.candidates.get(&update.Id()?) {
+                    info.Update(&update)?;
+                }
+            }
+            Event::Removed(generation, id) if generation == self.generation => {
+                self.candidates.remove(&id);
+                self.attempted.remove(&id);
+            }
+            Event::Stopped(generation) if self.watch.is_some() && generation == self.generation => {
+                self.stop_search();
+                self.warning("Bluetooth discovery stopped. Turn Bluetooth on and press Ctrl+Alt+M to try again.");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub fn run(
+    name: String,
+    incoming: Receiver<Event>,
+    events: Sender<Event>,
+    status: Sender<Update>,
+) -> Result<()> {
+    let _apartment = Apartment::enter(false)?;
+    let mut monitor = Monitor {
+        name,
+        events,
+        status,
+        generation: 0,
+        watch: None,
+        candidates: HashMap::new(),
+        attempted: HashSet::new(),
+        retry: None,
+        retried: HashSet::new(),
+        candidate_since: None,
+        link: None,
+        next_link_check: Instant::now(),
+        pending: None,
+        release_after_pair: false,
+        watch_after_pair: false,
+        last_warning: None,
+    };
+    if let Err(error) = monitor.refresh_mice() {
+        monitor.warning(error);
+    }
+    if monitor.name.is_empty() {
+        monitor.report(
+            "Choose a paired Bluetooth mouse in the tray menu.",
+            false,
+            false,
+        );
+    } else {
+        match known_pairing(&monitor.name, None) {
+            Ok(Some(info)) => {
+                if let Err(error) = monitor.track(&info, false, false) {
+                    monitor.warning(error);
+                }
+            }
+            Ok(None) => monitor.report(
+                format!("Paused. Ready to search for {}.", monitor.name),
+                false,
+                false,
+            ),
+            Err(error) => monitor.warning(error),
         }
     }
-    let Some(candidate) = candidate else {
-        return Err("Windows did not find the mouse in pairing mode.".into());
-    };
-    let address =
-        endpoint_address(&candidate).ok_or("Windows did not report the new Bluetooth address.")?;
-    let result = wait(candidate.Pairing()?.PairAsync()?, Duration::from_secs(60))?.Status()?;
-    if matches!(
-        result,
-        DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired
-    ) {
-        Ok(Some(address))
-    } else {
-        Err(format!("Windows could not pair the mouse ({}).", result.0).into())
+
+    loop {
+        // The one worker serializes Windows pairing and unpairing. Tray hotkeys remain responsive.
+        match incoming.recv_timeout(Duration::from_millis(150)) {
+            Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(pending) = &monitor.pending {
+                    let _ = pending.operation.Cancel();
+                }
+                return Ok(());
+            }
+            Ok(event) => {
+                if let Err(error) = monitor.event(event) {
+                    monitor.warning(error);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let result = monitor
+            .finish_pair()
+            .and_then(|()| monitor.check_link())
+            .and_then(|()| monitor.try_pair());
+        if let Err(error) = result {
+            monitor.warning(error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link() -> Link {
+        Link {
+            id: HSTRING::from("test"),
+            was_connected: false,
+            disconnected_since: None,
+            settling_until: None,
+        }
+    }
+
+    #[test]
+    fn saved_pairing_survives_startup_without_a_connection() {
+        let mut link = link();
+        let boot = Instant::now();
+        assert!(!link.observe(false, boot));
+        assert!(!link.is_connected());
+        assert!(!link.observe(false, boot + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn only_a_sustained_loss_after_connection_requests_unpairing() {
+        let mut link = link();
+        let boot = Instant::now();
+        assert!(!link.observe(true, boot));
+        assert!(link.is_connected());
+        assert!(!link.observe(false, boot + Duration::from_secs(1)));
+        assert!(!link.is_connected());
+        assert!(!link.observe(true, boot + Duration::from_secs(2)));
+        assert!(link.is_connected());
+        assert!(!link.observe(false, boot + Duration::from_secs(3)));
+        assert!(!link.observe(false, boot + Duration::from_secs(4)));
+        assert!(link.observe(false, boot + Duration::from_secs(5)));
     }
 }
