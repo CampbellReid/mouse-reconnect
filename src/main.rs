@@ -2,6 +2,7 @@
 
 mod bluetooth;
 mod devices;
+mod diagnostics;
 mod settings;
 mod tray;
 
@@ -47,8 +48,13 @@ fn run() -> Result<()> {
     let _apartment = Apartment::enter(true)?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
-        [] => tray::run(settings::load()?.unwrap_or_default()),
-        [flag, name] if flag == "--name" && !name.trim().is_empty() => tray::run(name.clone()),
+        [] => tray::run(settings::load()?.unwrap_or_default(), "manual"),
+        [flag] if flag == "--startup" => {
+            tray::run(settings::load()?.unwrap_or_default(), "sign_in")
+        }
+        [flag, name] if flag == "--name" && !name.trim().is_empty() => {
+            tray::run(name.clone(), "name_override")
+        }
         [flag] if flag == "--quit" => {
             tray::quit();
             Ok(())
@@ -59,6 +65,7 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(error) = run() {
+        diagnostics::record("app_error", format_args!("{error:?}"));
         let error = wide(&error.to_string());
         unsafe {
             MessageBoxW(None, PCWSTR(error.as_ptr()), TITLE, MB_OK | MB_ICONWARNING);

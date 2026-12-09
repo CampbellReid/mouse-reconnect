@@ -15,14 +15,15 @@ use windows::Foundation::{IPropertyValue, TypedEventHandler};
 use windows::core::{HSTRING, IInspectable, Interface};
 use windows_future::{AsyncStatus, IAsyncOperation};
 
-use crate::{Apartment, Result, devices, settings};
+use crate::{Apartment, Result, devices, diagnostics, settings};
 
 const ADDRESS: &str = "System.Devices.Aep.DeviceAddress";
 const CONNECTED: &str = "System.Devices.Aep.IsConnected";
 const CONNECTABLE: &str = "System.Devices.Aep.Bluetooth.Le.IsConnectable";
+const CANDIDATE_WINDOW: Duration = Duration::from_millis(600);
 
 pub enum Event {
-    Toggle,
+    Toggle(Instant),
     Release,
     RefreshMice,
     SelectMouse(String),
@@ -74,6 +75,47 @@ fn flag(info: &DeviceInformation, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CandidateState {
+    connectable: bool,
+    can_pair: bool,
+}
+
+fn candidate_state(info: &DeviceInformation, name: &str) -> Option<CandidateState> {
+    if !info.Name().is_ok_and(|value| value.to_string() == name) {
+        return None;
+    }
+    Some(CandidateState {
+        connectable: flag(info, CONNECTABLE),
+        can_pair: info
+            .Pairing()
+            .and_then(|pairing| pairing.CanPair())
+            .unwrap_or(false),
+    })
+}
+
+#[derive(Default)]
+struct CandidateWindow(Option<(HSTRING, Instant)>);
+
+impl CandidateWindow {
+    fn ready(&mut self, id: &HSTRING, connectable: bool, now: Instant) -> bool {
+        if self.0.as_ref().is_none_or(|(previous, _)| previous != id) {
+            self.0 = Some((id.clone(), now));
+        }
+        // Windows can alternate IsConnectable on consecutive updates for the same mouse.
+        // Wait for name ambiguity to settle, then pair on a connectable update.
+        connectable
+            && self
+                .0
+                .as_ref()
+                .is_some_and(|(_, since)| now - *since >= CANDIDATE_WINDOW)
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 fn wait<T: windows::core::RuntimeType + 'static>(
     operation: IAsyncOperation<T>,
     seconds: u64,
@@ -90,13 +132,22 @@ fn wait<T: windows::core::RuntimeType + 'static>(
 }
 
 fn paired_endpoints() -> Result<Vec<DeviceInformation>> {
+    let started = Instant::now();
     let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)?;
     let operation = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
         &selector,
         &properties(),
         DeviceInformationKind::AssociationEndpoint,
     )?;
-    Ok(wait(operation, 8)?.into_iter().collect())
+    let result = wait(operation, 8);
+    if started.elapsed() >= Duration::from_millis(500) || result.is_err() {
+        diagnostics::elapsed(
+            "paired_endpoints_query",
+            started,
+            format_args!("success={}", result.is_ok()),
+        );
+    }
+    Ok(result?.into_iter().collect())
 }
 
 fn paired(name: &str) -> Result<Vec<DeviceInformation>> {
@@ -144,8 +195,16 @@ fn known_pairing(name: &str, preferred: Option<&HSTRING>) -> Result<Option<Devic
     Err(format!("Windows has several pairings named {name}. Remove the unwanted entries in Bluetooth settings.").into())
 }
 
-fn unpair(info: &DeviceInformation) -> Result<()> {
-    let state = wait(info.Pairing()?.UnpairAsync()?, 20)?.Status()?;
+fn unpair(info: &DeviceInformation, reason: &str) -> Result<()> {
+    let started = Instant::now();
+    diagnostics::record("unpair_started", reason);
+    let result = (|| -> Result<_> { Ok(wait(info.Pairing()?.UnpairAsync()?, 20)?.Status()?) })();
+    diagnostics::elapsed(
+        "unpair_finished",
+        started,
+        format_args!("{reason} result={result:?}"),
+    );
+    let state = result?;
     if matches!(
         state,
         DeviceUnpairingResultStatus::Unpaired | DeviceUnpairingResultStatus::AlreadyUnpaired
@@ -161,6 +220,7 @@ fn unpair(info: &DeviceInformation) -> Result<()> {
 }
 
 struct Watch {
+    started: Instant,
     device_watcher: DeviceWatcher,
     added: i64,
     updated: i64,
@@ -170,6 +230,7 @@ struct Watch {
 
 impl Watch {
     fn start(generation: u64, sender: &Sender<Event>) -> Result<Self> {
+        let started = Instant::now();
         let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(false)?;
         let device_watcher =
             DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
@@ -216,6 +277,7 @@ impl Watch {
             }),
         )?;
         let watch = Self {
+            started,
             device_watcher,
             added,
             updated,
@@ -223,12 +285,14 @@ impl Watch {
             stopped,
         };
         watch.device_watcher.Start()?;
+        diagnostics::elapsed("discovery_started", started, "");
         Ok(watch)
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
+        diagnostics::elapsed("discovery_ended", self.started, "");
         let _ = self.device_watcher.RemoveAdded(self.added);
         let _ = self.device_watcher.RemoveUpdated(self.updated);
         let _ = self.device_watcher.RemoveRemoved(self.removed);
@@ -245,6 +309,7 @@ impl Drop for Watch {
 struct PairAttempt {
     info: DeviceInformation,
     operation: IAsyncOperation<DevicePairingResult>,
+    started: Instant,
     deadline: Instant,
     ceremony: DeviceInformationCustomPairing,
     requested: i64,
@@ -252,7 +317,9 @@ struct PairAttempt {
 }
 
 impl PairAttempt {
-    fn start(info: DeviceInformation) -> Result<Self> {
+    fn start(info: DeviceInformation, retry: bool) -> Result<Self> {
+        let started = Instant::now();
+        diagnostics::record("pairing_started", format_args!("retry={retry}"));
         let ceremony = info.Pairing()?.Custom()?;
         let confirmation_callback = Arc::new(AtomicBool::new(false));
         let confirmation = confirmation_callback.clone();
@@ -265,6 +332,7 @@ impl PairAttempt {
                 && args.PairingKind()? == DevicePairingKinds::ConfirmOnly
             {
                 confirmation.store(true, Ordering::Relaxed);
+                diagnostics::elapsed("windows_confirmation_callback", started, "");
                 args.Accept()?;
             }
             Ok(())
@@ -279,6 +347,7 @@ impl PairAttempt {
         Ok(Self {
             info,
             operation,
+            started,
             deadline: Instant::now() + Duration::from_secs(75),
             ceremony,
             requested,
@@ -330,7 +399,7 @@ struct Monitor {
     attempted: HashSet<HSTRING>,
     retry: Option<(HSTRING, Instant)>,
     retried: HashSet<HSTRING>,
-    candidate_since: Option<Instant>,
+    candidate_window: CandidateWindow,
     link: Option<Link>,
     next_link_check: Instant,
     pending: Option<PairAttempt>,
@@ -399,6 +468,7 @@ impl Monitor {
     fn warning(&mut self, error: impl ToString) {
         let text = error.to_string();
         if self.last_warning.as_ref() != Some(&text) {
+            diagnostics::record("bluetooth_warning", format_args!("{text:?}"));
             self.report(text.clone(), true, true);
             self.last_warning = Some(text);
         }
@@ -410,13 +480,17 @@ impl Monitor {
         self.attempted.clear();
         self.retry = None;
         self.retried.clear();
-        self.candidate_since = None;
+        self.candidate_window.clear();
     }
 
     fn track(&mut self, info: &DeviceInformation, notify: bool, newly_paired: bool) -> Result<()> {
         let id = info.Id()?;
         let connected = flag(info, CONNECTED);
         self.stop_search();
+        diagnostics::record(
+            "pairing_tracked",
+            format_args!("bluetooth_connected={connected} newly_paired={newly_paired}"),
+        );
         self.link = Some(Link {
             id,
             was_connected: connected,
@@ -438,11 +512,18 @@ impl Monitor {
             return Err("Choose a paired Bluetooth mouse from the tray menu first.".into());
         }
         self.last_warning = None;
-        if let Some(info) = known_pairing(&self.name, self.link.as_ref().map(|l| &l.id))? {
+        let started = Instant::now();
+        let existing = known_pairing(&self.name, self.link.as_ref().map(|l| &l.id));
+        diagnostics::elapsed(
+            "search_saved_pairing_check",
+            started,
+            format_args!("found={:?}", existing.as_ref().map(Option::is_some)),
+        );
+        if let Some(info) = existing? {
             if flag(&info, CONNECTED) {
                 return self.track(&info, true, false);
             }
-            unpair(&info)?;
+            unpair(&info, "before_search")?;
         }
         self.link = None;
         self.generation = self.generation.wrapping_add(1);
@@ -476,7 +557,7 @@ impl Monitor {
             known_pairing(&self.name, None)?
         };
         if let Some(info) = found {
-            unpair(&info)?;
+            unpair(&info, "release_requested")?;
             self.report(
                 format!("Paused. Windows removed the {} pairing.", self.name),
                 true,
@@ -524,6 +605,7 @@ impl Monitor {
         if self.watch.is_some() {
             // A pairing completed through Swift Pair or Settings also satisfies this search.
             if let [info] = devices.as_slice() {
+                diagnostics::record("windows_pairing_detected", "outside_app_pairing_attempt");
                 self.track(info, true, false)?;
             }
             return Ok(());
@@ -546,8 +628,15 @@ impl Monitor {
         let connected = info.is_some_and(|info| flag(info, CONNECTED));
         let previously_connected = link.is_connected();
         let disconnected = link.observe(connected, Instant::now());
+        if connected != previously_connected {
+            diagnostics::record(
+                "bluetooth_link_changed",
+                format_args!("connected={connected}"),
+            );
+        }
         if !link.was_connected && info.is_none() && !settling {
             self.link = None;
+            diagnostics::record("pairing_no_longer_present", "");
             self.report("Paused", false, false);
             return Ok(());
         }
@@ -564,7 +653,7 @@ impl Monitor {
         }
         self.link = None;
         if let Some(info) = info {
-            unpair(info)?;
+            unpair(info, "sustained_disconnect")?;
         }
         self.report(
             format!(
@@ -596,6 +685,12 @@ impl Monitor {
                 .and_then(|result| result.Status())
                 .map_err(Into::into)
         };
+        let confirmation_callback = pending.confirmation_callback.load(Ordering::Relaxed);
+        diagnostics::elapsed(
+            "pairing_finished",
+            pending.started,
+            format_args!("result={result:?} confirmation_callback={confirmation_callback}"),
+        );
         if self.release_after_pair {
             self.release_after_pair = false;
             let resume = std::mem::take(&mut self.watch_after_pair);
@@ -603,7 +698,7 @@ impl Monitor {
                 result,
                 Ok(DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired)
             ) {
-                unpair(&pending.info)?;
+                unpair(&pending.info, "release_requested_during_pairing")?;
                 self.report(
                     format!("Paused. Windows removed the {} pairing.", self.name),
                     true,
@@ -630,7 +725,6 @@ impl Monitor {
             }
             Ok(status) => {
                 let id = pending.info.Id()?;
-                let confirmation_callback = pending.confirmation_callback.load(Ordering::Relaxed);
                 if self.watch.is_some()
                     && !confirmation_callback
                     && matches!(
@@ -641,6 +735,7 @@ impl Monitor {
                     && !self.retried.contains(&id)
                 {
                     self.retry = Some((id, Instant::now() + Duration::from_secs(2)));
+                    diagnostics::record("pairing_retry_scheduled", "delay_ms=2000");
                     self.report(
                         "Windows could not start pairing. Retrying once.",
                         false,
@@ -662,17 +757,16 @@ impl Monitor {
         if self.watch.is_none() || self.pending.is_some() {
             return Ok(());
         }
-        let mut found = self.candidates.iter().filter(|(_, info)| {
-            info.Name().is_ok_and(|name| name.to_string() == self.name)
-                && flag(info, CONNECTABLE)
-                && info.Pairing().and_then(|p| p.CanPair()).unwrap_or(false)
+        let mut found = self.candidates.iter().filter_map(|(id, info)| {
+            let state = candidate_state(info, &self.name)?;
+            state.can_pair.then_some((id, info, state.connectable))
         });
-        let Some((id, candidate)) = found.next() else {
-            self.candidate_since = None;
+        let Some((id, candidate, connectable)) = found.next() else {
+            self.candidate_window.clear();
             return Ok(());
         };
         if found.next().is_some() {
-            self.candidate_since = None;
+            self.candidate_window.clear();
             self.warning(format!("Several nearby devices are advertising as {}. Put only your mouse in pairing mode.", self.name));
             return Ok(());
         }
@@ -683,26 +777,29 @@ impl Monitor {
         if self.attempted.contains(id) && !retrying {
             return Ok(());
         }
-        if self
-            .candidate_since
-            .get_or_insert_with(Instant::now)
-            .elapsed()
-            < Duration::from_millis(600)
-        {
+        if !self.candidate_window.ready(id, connectable, Instant::now()) {
             return Ok(());
         }
         let id = id.clone();
         let info = candidate.clone();
-        self.candidate_since = None;
+        self.candidate_window.clear();
         if retrying {
             self.retry = None;
             self.retried.insert(id.clone());
         }
         self.attempted.insert(id);
-        if let Some(existing) = known_pairing(&self.name, None)? {
+        let started = Instant::now();
+        let existing = known_pairing(&self.name, None);
+        diagnostics::elapsed(
+            "pairing_preflight_check",
+            started,
+            format_args!("found={:?}", existing.as_ref().map(Option::is_some)),
+        );
+        if let Some(existing) = existing? {
+            diagnostics::record("windows_pairing_detected", "before_app_pairing_attempt");
             return self.track(&existing, true, false);
         }
-        self.pending = Some(PairAttempt::start(info)?);
+        self.pending = Some(PairAttempt::start(info, retrying)?);
         self.report(
             format!("Found {}. Follow any Windows pairing prompt.", self.name),
             true,
@@ -713,24 +810,39 @@ impl Monitor {
 
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::Toggle => self.toggle()?,
+            Event::Toggle(queued) => {
+                diagnostics::elapsed("toggle_handled", queued, "time_in_worker_queue");
+                self.toggle()?;
+            }
             Event::Release => self.release()?,
             Event::RefreshMice => self.refresh_mice()?,
             Event::SelectMouse(name) => self.select_mouse(name)?,
             Event::Added(generation, info)
                 if self.watch.is_some() && generation == self.generation =>
             {
+                if let Some(state) = candidate_state(&info, &self.name) {
+                    diagnostics::record("target_discovered", format_args!("{state:?}"));
+                }
                 self.candidates.insert(info.Id()?, info);
             }
             Event::Updated(generation, update)
                 if self.watch.is_some() && generation == self.generation =>
             {
                 if let Some(info) = self.candidates.get(&update.Id()?) {
+                    let before = candidate_state(info, &self.name);
                     info.Update(&update)?;
+                    let after = candidate_state(info, &self.name);
+                    if before != after {
+                        diagnostics::record("target_discovery_changed", format_args!("{after:?}"));
+                    }
                 }
             }
             Event::Removed(generation, id) if generation == self.generation => {
-                self.candidates.remove(&id);
+                if let Some(info) = self.candidates.remove(&id)
+                    && candidate_state(&info, &self.name).is_some()
+                {
+                    diagnostics::record("target_no_longer_discovered", "");
+                }
                 self.attempted.remove(&id);
             }
             Event::Stopped(generation) if self.watch.is_some() && generation == self.generation => {
@@ -760,7 +872,7 @@ pub fn run(
         attempted: HashSet::new(),
         retry: None,
         retried: HashSet::new(),
-        candidate_since: None,
+        candidate_window: CandidateWindow::default(),
         link: None,
         next_link_check: Instant::now(),
         pending: None,
@@ -798,6 +910,7 @@ pub fn run(
         match incoming.recv_timeout(Duration::from_millis(150)) {
             Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 if let Some(pending) = &monitor.pending {
+                    diagnostics::elapsed("pairing_cancelled", pending.started, "app_exit");
                     let _ = pending.operation.Cancel();
                 }
                 return Ok(());
@@ -822,6 +935,34 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flapping_connectable_flag_does_not_reset_candidate_window() {
+        let mut window = CandidateWindow::default();
+        let id = HSTRING::from("test mouse");
+        let start = Instant::now();
+        assert!(!window.ready(&id, true, start));
+        for ms in (100..=600).step_by(100) {
+            assert!(!window.ready(&id, false, start + Duration::from_millis(ms)));
+            if ms < 600 {
+                assert!(!window.ready(&id, true, start + Duration::from_millis(ms + 1)));
+            }
+        }
+        assert!(window.ready(&id, true, start + Duration::from_millis(601)));
+    }
+
+    #[test]
+    fn ambiguity_or_a_changed_candidate_requires_a_new_window() {
+        let mut window = CandidateWindow::default();
+        let first = HSTRING::from("first endpoint");
+        let other = HSTRING::from("other endpoint");
+        let start = Instant::now();
+        assert!(!window.ready(&first, true, start));
+        assert!(!window.ready(&other, true, start + CANDIDATE_WINDOW));
+        window.clear();
+        assert!(!window.ready(&other, true, start + CANDIDATE_WINDOW * 2));
+        assert!(window.ready(&other, true, start + CANDIDATE_WINDOW * 3));
+    }
 
     fn link() -> Link {
         Link {

@@ -8,15 +8,13 @@ use windows::core::PCWSTR;
 
 use crate::Result;
 
-fn path() -> Result<PathBuf> {
+pub fn data_dir() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").ok_or("Windows did not return Local AppData.")?;
-    Ok(PathBuf::from(base)
-        .join("Mouse Pair Watch")
-        .join("mouse-name.txt"))
+    Ok(PathBuf::from(base).join("Mouse Pair Watch"))
 }
 
 pub fn load() -> Result<Option<String>> {
-    load_from(&path()?)
+    load_from(&data_dir()?.join("mouse-name.txt"))
 }
 
 fn load_from(path: &Path) -> Result<Option<String>> {
@@ -29,7 +27,7 @@ fn load_from(path: &Path) -> Result<Option<String>> {
 }
 
 pub fn save(name: &str) -> Result<()> {
-    save_to(&path()?, name)
+    save_to(&data_dir()?.join("mouse-name.txt"), name)
 }
 
 fn save_to(destination: &Path, name: &str) -> Result<()> {

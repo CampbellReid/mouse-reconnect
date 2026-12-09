@@ -1,6 +1,6 @@
 [package]
 name = "mouse-pair-watch"
-version = "2.0.0"
+version = "2.0.2"
 edition = "2024"
 publish = false
 
@@ -23,6 +23,7 @@ windows = { version = "0.62.2", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",

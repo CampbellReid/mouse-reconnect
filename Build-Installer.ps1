@@ -17,4 +17,4 @@ cargo build --locked --release --manifest-path (Join-Path $PSScriptRoot 'Cargo.t
 if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }
 & $IsccPath (Join-Path $PSScriptRoot 'installer\mouse-pair-watch.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
-Get-Item -LiteralPath (Join-Path $PSScriptRoot 'dist\mouse-pair-watch-2.0.0-windows-x64-setup.exe')
+Get-Item -LiteralPath (Join-Path $PSScriptRoot 'dist\mouse-pair-watch-2.0.2-windows-x64-setup.exe')

@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -19,7 +20,7 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::{
     Result, TITLE,
     bluetooth::{self, Event, Status, TrayState, Update},
-    wide,
+    diagnostics, wide,
 };
 
 const CLASS: PCWSTR = w!("MousePairWatch.Window");
@@ -37,6 +38,8 @@ struct App {
     status: Status,
     hotkey: bool,
     taskbar_created: u32,
+    icon_visible: bool,
+    retry_icon_at: Instant,
 }
 
 thread_local! {
@@ -116,39 +119,80 @@ fn set_startup(enabled: bool) -> Result<()> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(PCWSTR(target.as_ptr()))?;
+        link.SetArguments(w!("--startup"))?;
         let file: IPersistFile = link.cast()?;
         file.Save(PCWSTR(destination.as_ptr()), true)?;
     }
     Ok(())
 }
 
-fn open_bluetooth_settings(hwnd: HWND) -> Result<()> {
+fn open(hwnd: HWND, target: PCWSTR, parameters: PCWSTR, error: &'static str) -> Result<()> {
     let result = unsafe {
         ShellExecuteW(
             Some(hwnd),
             w!("open"),
-            w!("ms-settings:bluetooth"),
-            None,
+            target,
+            parameters,
             None,
             SW_SHOWNORMAL,
         )
     };
     if result.0 as isize <= 32 {
-        return Err("Windows could not open Bluetooth settings.".into());
+        return Err(error.into());
     }
     Ok(())
 }
+
+fn open_bluetooth_settings(hwnd: HWND) -> Result<()> {
+    diagnostics::record("bluetooth_settings_requested", "");
+    open(
+        hwnd,
+        w!("ms-settings:bluetooth"),
+        PCWSTR::null(),
+        "Windows could not open Bluetooth settings.",
+    )
+}
+
 impl App {
+    fn update_icon(&mut self, hwnd: HWND, source: &str) {
+        let action = if self.icon_visible {
+            NIM_MODIFY
+        } else {
+            NIM_ADD
+        };
+        match icon(hwnd, &self.status, action) {
+            Ok(()) => {
+                if !self.icon_visible {
+                    diagnostics::record("tray_icon_registered", format_args!("source={source}"));
+                }
+                self.icon_visible = true;
+            }
+            Err(error) => {
+                if source != "retry" {
+                    diagnostics::record(
+                        "tray_icon_error",
+                        format_args!("source={source} {error:?}"),
+                    );
+                }
+                self.icon_visible = false;
+                self.retry_icon_at = Instant::now() + Duration::from_secs(1);
+            }
+        }
+    }
+
     fn show(&mut self, hwnd: HWND, status: Status) {
         let caption = wide(&format!("Mouse Pair Watch - {}", status.text));
         unsafe {
             let _ = SetWindowTextW(hwnd, PCWSTR(caption.as_ptr()));
         }
         self.status = status;
-        let _ = icon(hwnd, &self.status, NIM_MODIFY);
+        if self.icon_visible {
+            self.update_icon(hwnd, "status_update");
+        }
     }
 
     fn warning(&mut self, hwnd: HWND, message: String) {
+        diagnostics::record("tray_warning", format_args!("{message:?}"));
         self.show(
             hwnd,
             Status {
@@ -227,6 +271,7 @@ impl App {
                 let check = if startup { MF_CHECKED } else { MF_UNCHECKED };
                 AppendMenuW(menu, MF_STRING | check, 3, w!("Launch at sign-in"))?;
                 AppendMenuW(menu, MF_STRING, 5, w!("Open Bluetooth settings"))?;
+                AppendMenuW(menu, MF_STRING, 7, w!("Open diagnostic log"))?;
                 AppendMenuW(menu, MF_STRING, 4, w!("Exit"))?;
                 let _ = SetForegroundWindow(hwnd);
                 let picked = TrackPopupMenu(
@@ -254,18 +299,36 @@ impl App {
         Ok(())
     }
 
+    fn toggle(&self, source: &str) -> Result<()> {
+        let received = Instant::now();
+        diagnostics::record("toggle_received", format_args!("source={source}"));
+        Ok(self.commands.send(Event::Toggle(received))?)
+    }
+
     fn command(&self, hwnd: HWND, command: usize) -> Result<()> {
         match command {
-            1 => {
-                self.commands.send(Event::Toggle)?;
-            }
+            1 => self.toggle("tray")?,
             2 => {
+                diagnostics::record("release_requested", "source=tray");
                 self.commands.send(Event::Release)?;
             }
             3 => set_startup(!startup_path()?.is_file())?,
             4 => unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))? },
             5 => open_bluetooth_settings(hwnd)?,
             6 => self.commands.send(Event::RefreshMice)?,
+            7 => {
+                let path = diagnostics::path()?;
+                if !path.is_file() {
+                    return Err("The diagnostic log is unavailable.".into());
+                }
+                let parameters = wide(&format!("\"{}\"", path.display()));
+                open(
+                    hwnd,
+                    w!("notepad.exe"),
+                    PCWSTR(parameters.as_ptr()),
+                    "Windows could not open the diagnostic log.",
+                )?;
+            }
             command if command >= FIRST_MOUSE => {
                 if let Some(name) = self.mice.get(command - FIRST_MOUSE) {
                     self.commands.send(Event::SelectMouse(name.clone()))?;
@@ -284,10 +347,17 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == WM_CLOSE {
+        diagnostics::record("app_close_requested", "");
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
         return LRESULT(0);
+    }
+    if message == WM_ENDSESSION && wparam.0 != 0 {
+        diagnostics::record(
+            "windows_session_ending",
+            format_args!("flags={:#x}", lparam.0),
+        );
     }
     if message == WM_DESTROY {
         APP.with(|app| {
@@ -323,7 +393,7 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_HOTKEY if wparam.0 == HOTKEY as usize => {
-                if let Err(error) = app.commands.send(Event::Toggle) {
+                if let Err(error) = app.toggle("hotkey") {
                     app.warning(hwnd, error.to_string());
                 }
             }
@@ -347,9 +417,13 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                 }
+                if !app.icon_visible && Instant::now() >= app.retry_icon_at {
+                    app.update_icon(hwnd, "retry");
+                }
             }
             message if message == app.taskbar_created && message != 0 => {
-                let _ = icon(hwnd, &app.status, NIM_ADD);
+                app.icon_visible = false;
+                app.update_icon(hwnd, "taskbar_created");
             }
             _ => return false,
         }
@@ -379,14 +453,19 @@ impl Drop for AppMutex {
     }
 }
 
-pub fn run(name: String) -> Result<()> {
+pub fn run(name: String, source: &str) -> Result<()> {
     unsafe {
         let mutex = CreateMutexW(None, false, w!("Local\\MousePairWatch.App"))?;
         let exists = GetLastError() == ERROR_ALREADY_EXISTS;
         let _mutex = AppMutex(mutex);
         if exists {
+            diagnostics::record("app_already_running", format_args!("source={source}"));
             return Ok(());
         }
+        diagnostics::record(
+            "app_started",
+            format_args!("version={} source={source}", env!("CARGO_PKG_VERSION")),
+        );
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
             hInstance: instance.into(),
@@ -418,14 +497,17 @@ pub fn run(name: String) -> Result<()> {
             notify: false,
             warning: false,
         };
-        icon(hwnd, &status, NIM_ADD)?;
-        let hotkey = RegisterHotKey(
+        let hotkey_registration = RegisterHotKey(
             Some(hwnd),
             HOTKEY,
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             u32::from(b'M'),
-        )
-        .is_ok();
+        );
+        diagnostics::record(
+            "hotkey_registration",
+            format_args!("{hotkey_registration:?}"),
+        );
+        let hotkey = hotkey_registration.is_ok();
         let _ = RegisterHotKey(
             Some(hwnd),
             SETTINGS_HOTKEY,
@@ -437,6 +519,7 @@ pub fn run(name: String) -> Result<()> {
         let worker_commands = commands.clone();
         let worker = std::thread::spawn(move || {
             if let Err(error) = bluetooth::run(name, incoming, worker_commands, reports.clone()) {
+                diagnostics::record("bluetooth_worker_error", format_args!("{error:?}"));
                 let _ = reports.send(Update::State(Status {
                     state: TrayState::Idle,
                     can_release: false,
@@ -454,7 +537,10 @@ pub fn run(name: String) -> Result<()> {
             status,
             hotkey,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            icon_visible: false,
+            retry_icon_at: Instant::now(),
         };
+        app.update_icon(hwnd, "startup");
         if !hotkey {
             app.warning(
                 hwnd,
@@ -478,6 +564,7 @@ pub fn run(name: String) -> Result<()> {
         }
         // Shutdown is queued with other commands so a release already in progress can finish.
         let _ = worker.join();
+        diagnostics::record("app_exited", "");
     }
     Ok(())
 }

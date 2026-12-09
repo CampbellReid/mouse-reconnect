@@ -20,6 +20,12 @@ Search starts off at launch or sign-in. Windows can still reconnect to a saved p
 
 If you use Remote Desktop, pair the mouse to the PC running the Remote Desktop client so its input is forwarded into the session.
 
+## Diagnose a slow connection
+
+Choose **Open diagnostic log** in the tray. The log records UTC timestamps for the hotkey, discovery, Windows pairing results, and Bluetooth connection changes. The `elapsed_ms` values show how long individual steps took. Use Windows device setup events to check when the mouse driver started.
+
+The app keeps the current log and one previous log in `%LOCALAPPDATA%\Mouse Pair Watch`, up to 256 KiB each.
+
 ## Build
 
 Use the Windows MSVC Rust toolchain, Windows SDK, and Inno Setup 6. Run **Build-Installer.ps1** to write the x64 installer to **dist**.
